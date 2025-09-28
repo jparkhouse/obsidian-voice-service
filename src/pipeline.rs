@@ -1,7 +1,7 @@
-use crate::{config::Config, fsutil, openai::OpenAI};
+use crate::{config::Config, fsutil, openai::AIProcess};
 use anyhow::{Context, Result};
 use regex::Regex;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tokio::{fs as tfs, fs::File, io::AsyncReadExt};
 
 fn is_audio(p: &Path) -> bool {
@@ -16,7 +16,7 @@ fn is_audio(p: &Path) -> bool {
 fn is_markdown(p: &Path) -> bool {
     p.extension()
         .and_then(|s| s.to_str())
-        .map_or(false, |ext| ext.eq_ignore_ascii_case("md"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
 fn escape_regex(s: &str) -> String {
@@ -95,7 +95,12 @@ pub async fn replace_embeds_in_vault(
     Ok(total_changed)
 }
 
-pub async fn process_one(cfg: &Config, ai: &OpenAI, audio_path: &Path) -> Result<Option<PathBuf>> {
+/// returns true if inline md is updated, false if file was not embedded
+pub async fn process_one<T: AIProcess>(
+    cfg: &Config,
+    ai: &T,
+    audio_path: &Path,
+) -> Result<Option<bool>> {
     // idempotency: skip if .ok exists
     let ok = fsutil::mark_processed(audio_path);
     if ok.exists() {
@@ -116,19 +121,22 @@ pub async fn process_one(cfg: &Config, ai: &OpenAI, audio_path: &Path) -> Result
         .unwrap_or("audio.bin")
         .to_string();
     let raw = ai
-        .transcribe_whisper(&cfg.whisper_model, bytes, &filename)
+        .transcribe(cfg.whisper_model.clone(), bytes, filename)
         .await
         .with_context(|| "whisper transcription failed")?;
 
     // LLM polish
     let polished = ai
-        .polish_markdown(&cfg.polish_model, &raw)
+        .polish_to_md(cfg.polish_model.clone(), raw)
         .await
         .with_context(|| "polish markdown failed")?;
 
     // Optional summary at top
     let final_md = if cfg.make_summary {
-        match ai.summarize(&cfg.polish_model, &polished).await {
+        match ai
+            .summarise(cfg.polish_model.clone(), polished.clone())
+            .await
+        {
             Ok(s) if !s.trim().is_empty() => {
                 format!("> **Summary**\n{}\n\n---\n\n{}", s.trim(), polished)
             }
@@ -141,27 +149,28 @@ pub async fn process_one(cfg: &Config, ai: &OpenAI, audio_path: &Path) -> Result
     // Try to inline into any notes that embed this audio
     let replaced_count = replace_embeds_in_vault(&cfg.vault_root, audio_path, &final_md).await?;
 
-    // If no note referenced it, write a standalone .md next to the audio
-    let md_path = if replaced_count == 0 {
+    let is_inlined = if replaced_count > 0 {
+        true
+    } else {
+        // If no note referenced it, write a standalone .md next to the audio
         let base = audio_path
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or_else(|| anyhow::anyhow!("audio missing stem"))?
             .to_string();
         let parent = audio_path.parent().unwrap_or(&cfg.vault_root);
-        Some(fsutil::write_markdown(parent, &base, &final_md)?)
-    } else {
-        None
+        let _ = fsutil::write_markdown(parent, &base, &final_md)?;
+        false
     };
 
     // Move audio to archive and mark processed
     let _moved = fsutil::move_file(audio_path, &cfg.archive_audio)?;
     std::fs::write(ok, b"")?;
 
-    Ok(md_path)
+    Ok(Some(is_inlined))
 }
 
-pub async fn scan_and_process(cfg: &Config, ai: &OpenAI) -> Result<usize> {
+pub async fn scan_and_process<T: AIProcess>(cfg: &Config, ai: &T) -> Result<usize> {
     let mut count = 0;
     for entry in walkdir::WalkDir::new(&cfg.vault_root)
         .into_iter()
@@ -173,7 +182,8 @@ pub async fn scan_and_process(cfg: &Config, ai: &OpenAI) -> Result<usize> {
         let entry = entry?;
         let p = entry.path();
         if entry.file_type().is_file() && is_audio(p) {
-            if let Ok(Some(_)) = process_one(cfg, ai, p).await {
+            let did_process_one = process_one(cfg, ai, p).await?.is_some();
+            if did_process_one {
                 count += 1;
             }
         }

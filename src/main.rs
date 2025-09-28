@@ -1,15 +1,9 @@
-mod config;
-mod fsutil;
-mod openai;
-mod pipeline;
-
 use anyhow::Result;
-use config::Config;
 use notify::{
     Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
-use openai::OpenAI;
-use std::sync::mpsc::channel;
+use obsidian_voice::{config::Config, fsutil, openai::OpenAI, pipeline};
+use std::sync::{Arc, mpsc::channel};
 use tokio::runtime::Runtime;
 
 fn main() -> Result<()> {
@@ -17,7 +11,7 @@ fn main() -> Result<()> {
     fsutil::ensure_dir(&cfg.vault_root)?;
     fsutil::ensure_dir(&cfg.archive_audio)?;
 
-    let ai = OpenAI::new(cfg.openai_api_key.clone());
+    let ai = Arc::new(OpenAI::new(cfg.openai_api_key.clone()));
 
     // initial scan
     let rt = Runtime::new()?;
@@ -48,10 +42,9 @@ fn main() -> Result<()> {
                 // only react to creates/modifies
                 if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_)) {
                     let cfg2 = cfg.clone();
-                    let ai2 = OpenAI::new(cfg.openai_api_key.clone());
                     rt.block_on(async {
                         // light, safe to run on every burst
-                        let _ = pipeline::scan_and_process(&cfg2, &ai2).await;
+                        let _ = pipeline::scan_and_process(&cfg2, &ai).await;
                     });
                 }
             }

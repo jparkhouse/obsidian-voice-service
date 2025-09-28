@@ -1,6 +1,20 @@
+use std::sync::Arc;
+
 use anyhow::Result;
+
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
+#[allow(async_fn_in_trait)]
+pub trait AIProcess {
+    async fn transcribe(
+        &self,
+        model: String,
+        file_bytes: Vec<u8>,
+        filename: String,
+    ) -> Result<String>;
+    async fn polish_to_md(&self, model: String, raw_text: String) -> Result<String>;
+    async fn summarise(&self, model: String, md_text: String) -> Result<String>;
+}
 
 #[derive(Debug, Deserialize)]
 struct WhisperResponse {
@@ -32,19 +46,19 @@ impl OpenAI {
             key,
         }
     }
+}
 
-    pub async fn transcribe_whisper(
+impl AIProcess for Arc<OpenAI> {
+    async fn transcribe(
         &self,
-        model: &str,
+        model: String,
         file_bytes: Vec<u8>,
-        filename: &str,
+        filename: String,
     ) -> Result<String> {
         let part = Part::bytes(file_bytes)
-            .file_name(filename.to_string())
+            .file_name(filename)
             .mime_str("application/octet-stream")?;
-        let form = Form::new()
-            .text("model", model.to_string())
-            .part("file", part);
+        let form = Form::new().text("model", model).part("file", part);
 
         let resp = self
             .client
@@ -60,7 +74,7 @@ impl OpenAI {
         Ok(resp.text.unwrap_or_default())
     }
 
-    pub async fn polish_markdown(&self, model: &str, raw_text: &str) -> Result<String> {
+    async fn polish_to_md(&self, model: String, raw_text: String) -> Result<String> {
         let prompt = format!(
             r#"Format for an Obsidian note. Light touch:
 - Fix punctuation & basic grammar; remove fillers.
@@ -94,14 +108,12 @@ Text:
             .json::<ChatResponse>()
             .await?;
 
-        Ok(resp
-            .choices
-            .first()
-            .map(|c| c.message.content.trim().to_string())
-            .unwrap_or_else(|| raw_text.to_string()))
+        let output = extract_response(resp).unwrap_or_else(|| raw_text.to_string());
+
+        Ok(output)
     }
 
-    pub async fn summarize(&self, model: &str, md_text: &str) -> Result<String> {
+    async fn summarise(&self, model: String, md_text: String) -> Result<String> {
         let prompt = format!(
             "Summarize the following as a terse bullet list for the top of an Obsidian note. Keep names and action items. 5 bullets max.\n\n---\n{md}",
             md = md_text
@@ -124,10 +136,13 @@ Text:
             .json::<ChatResponse>()
             .await?;
 
-        Ok(resp
-            .choices
-            .first()
-            .map(|c| c.message.content.trim().to_string())
-            .unwrap_or_default())
+        let output = extract_response(resp).unwrap_or_default();
+        Ok(output)
     }
+}
+
+fn extract_response(resp: ChatResponse) -> Option<String> {
+    resp.choices
+        .first()
+        .map(|c| c.message.content.trim().to_string())
 }

@@ -1,5 +1,8 @@
 use serde::Deserialize;
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -61,6 +64,22 @@ impl Config {
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(true),
         })
+    }
+
+    pub fn for_tests(vault_path: &Path, archive_audio_path: &Path) -> Self {
+        let vault_root = PathBuf::from(vault_path);
+        let archive_audio = PathBuf::from(archive_audio_path);
+
+        Self {
+            vault_root,
+            archive_audio,
+            inbox_audio: PathBuf::from(""),
+            transcript_dir: PathBuf::from(""),
+            openai_api_key: String::from("dummy key"),
+            whisper_model: String::from("some transcription model"),
+            polish_model: String::from("some LLM"),
+            make_summary: true,
+        }
     }
 }
 
